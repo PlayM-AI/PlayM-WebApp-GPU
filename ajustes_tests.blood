@@ -1,0 +1,35 @@
+namespace visor
+
+test "lee el archivo de ajustes" {
+    let a = leer_ajustes("; nota\r\n[visor]\r\nurl = juego.example/play?a=1&b=2\r\ntitulo = Mi Juego\r\nancho=1920\r\nprioridad = por_encima\r\nsin_limite_fps = si\r\nrara = 1\r\n")
+    assert a.url == "https://juego.example/play?a=1&b=2"
+    assert a.titulo == "Mi Juego"
+    assert a.ancho == 1920 && a.alto == 720
+    assert a.prioridad == .PorEncima
+    assert a.sin_limite_fps && a.gpu_dedicada && !a.pantalla_completa
+}
+
+test "un archivo vacío o con errores usa los valores por defecto" {
+    assert leer_ajustes("") == Ajustes {}
+    assert leer_ajustes("ancho = grande\nsin valor\nprioridad = tiempo_real\n") == Ajustes {}
+    assert leer_ajustes("ancho = 5\n").ancho == 320
+}
+
+test "respeta http y https y quita la marca BOM" {
+    assert normalizar_url("http://localhost:8080") == "http://localhost:8080"
+    assert normalizar_url("  ") == ""
+    assert leer_ajustes("\u{FEFF}url = https://a.example\n").url == "https://a.example"
+}
+
+test "los argumentos siguen los ajustes" {
+    let normal = argumentos_motor(Ajustes {}, 8)
+    assert normal.contains("--ignore-gpu-blocklist") && normal.contains("--num-raster-threads=4")
+    assert normal.contains("--force_high_performance_gpu") && !normal.contains("--disable-gpu-vsync")
+    let otro = argumentos_motor(Ajustes { gpu_dedicada: false, segundo_plano: false, sin_limite_fps: true, argumentos_extra: "--foo" }, 2)
+    assert !otro.contains("--num-raster-threads") && !otro.contains("--force_high") && !otro.contains("background")
+    assert otro.contains("--disable-gpu-vsync") && otro.ends_with(" --foo")
+}
+
+test "saca la carpeta de una ruta de Windows" {
+    assert carpeta_de("C:\\Juegos\\Visor\\VisorJuego.exe") == "C:\\Juegos\\Visor"
+}

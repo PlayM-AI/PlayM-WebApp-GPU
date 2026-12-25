@@ -1,0 +1,18 @@
+# Normalize text files to LF for cross-platform builds
+* text=auto
+
+*.c     text eol=lf
+*.h     text eol=lf
+*.blood text eol=lf
+*.sh    text eol=lf
+*.md    text eol=lf
+*.rc    text eol=lf
+*.txt   text eol=lf
+*.bat   text eol=crlf
+
+# Binary assets
+*.ico binary
+*.res binary
+*.dll binary
+*.exe binary
+*.zip binary

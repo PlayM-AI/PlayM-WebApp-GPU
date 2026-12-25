@@ -1,0 +1,26 @@
+/// `visor`: ventana de Windows que muestra un juego web con WebView2 (el motor de Edge/Chromium).
+Package {
+    name: "visor"
+    version: "0.1.0"
+    entry: "visor.main"
+    caps: [.Fs, .Env]
+    ffi: Ffi {
+        symbols: [
+            "@indirect",
+            "visor_*",
+            "CoInitializeEx", "CoTaskMemAlloc",
+            "RegisterClassExW", "CreateWindowExW", "DefWindowProcW", "ShowWindow", "UpdateWindow",
+            "GetMessageW", "TranslateMessage", "DispatchMessageW", "PostQuitMessage",
+            "GetWindowLongPtrW", "SetWindowLongPtrW", "GetClientRect", "SetWindowPos",
+            "GetWindowPlacement", "SetWindowPlacement", "MonitorFromWindow", "GetMonitorInfoW",
+            "LoadCursorW", "LoadIconW", "MessageBoxW", "SetTimer", "GetStockObject",
+            "DwmSetWindowAttribute", "ShellExecuteW", "SetThreadExecutionState",
+            "GetModuleHandleW", "GetModuleFileNameW", "LoadLibraryW", "GetProcAddress",
+            "GetActiveProcessorCount", "CreateToolhelp32Snapshot", "Process32FirstW", "Process32NextW",
+            "OpenProcess", "SetPriorityClass", "SetProcessInformation", "CloseHandle",
+        ]
+        windows: Link {
+            libs: ["user32", "gdi32", "ole32", "shell32", "dwmapi"]
+        }
+    }
+}

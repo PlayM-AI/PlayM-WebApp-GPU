@@ -1,0 +1,103 @@
+/// Ajustes del visor: lectura de `visor.ini` y opciones que recibe el motor web.
+/// Todo es código puro, sin llamadas a Windows, para poder probarlo en cualquier sistema.
+namespace visor
+
+@derive(Copy, Eq, Show)
+pub enum Prioridad { Normal, PorEncima, Alta }
+
+@derive(Eq, Show)
+pub struct Ajustes {
+    pub url: str = ""
+    pub titulo: str = "PlayM 3D Studio"
+    pub ancho: i64 = 1280
+    pub alto: i64 = 720
+    pub pantalla_completa: bool = false
+    pub prioridad: Prioridad = .Alta
+    pub gpu_dedicada: bool = true
+    pub sin_limite_fps: bool = false
+    pub segundo_plano: bool = true
+    pub argumentos_extra: str = ""
+}
+
+priv fn si_no(valor: str, defecto: bool) -> bool {
+    if valor == "si" || valor == "sí" || valor == "1" || valor == "true" { return true }
+    if valor == "no" || valor == "0" || valor == "false" { return false }
+    defecto
+}
+
+priv fn medida(valor: str, defecto: i64) -> i64 {
+    let n = std.num.parse_i64(valor) ?? defecto
+    std.num.clamp(n, 320, 16384)
+}
+
+/// Añade `https://` cuando la dirección viene sin protocolo. Vacía se queda vacía.
+pub fn normalizar_url(url: str) -> str {
+    let limpia = url.trim()
+    if limpia.is_empty() || limpia.starts_with("https://") || limpia.starts_with("http://") {
+        return limpia
+    }
+    "https://$limpia"
+}
+
+/// Lee líneas `clave = valor`. Ignora comentarios (`;` o `#`), secciones y claves desconocidas.
+pub fn leer_ajustes(texto: str) -> Ajustes {
+    let a = Ajustes {}
+    for cruda in texto.replace("\u{FEFF}", "").lines() {
+        let linea = cruda.trim()
+        if linea.is_empty() || linea.starts_with(";") || linea.starts_with("#") || linea.starts_with("[") { continue }
+        let igual = linea.find("=") ?? linea.len()
+        if igual == linea.len() { continue }
+        let clave = linea[0..igual].trim()
+        let valor = linea[igual + 1..linea.len()].trim()
+        match clave {
+            "url" => { a.url = normalizar_url(valor) }
+            "titulo" => { if !valor.is_empty() { a.titulo = valor } }
+            "ancho" => { a.ancho = medida(valor, a.ancho) }
+            "alto" => { a.alto = medida(valor, a.alto) }
+            "pantalla_completa" => { a.pantalla_completa = si_no(valor, a.pantalla_completa) }
+            "prioridad" => {
+                if valor == "normal" { a.prioridad = .Normal }
+                if valor == "por_encima" { a.prioridad = .PorEncima }
+                if valor == "alta" { a.prioridad = .Alta }
+            }
+            "gpu_dedicada" => { a.gpu_dedicada = si_no(valor, a.gpu_dedicada) }
+            "sin_limite_fps" => { a.sin_limite_fps = si_no(valor, a.sin_limite_fps) }
+            "segundo_plano" => { a.segundo_plano = si_no(valor, a.segundo_plano) }
+            "argumentos_extra" => { a.argumentos_extra = valor }
+            _ => {}
+        }
+    }
+    a
+}
+
+/// Opciones de Chromium para `nucleos` procesadores lógicos.
+pub fn argumentos_motor(a: Ajustes, nucleos: u32) -> str {
+    // GPU: dibujar siempre con la tarjeta gráfica, aunque el controlador esté en la lista negra.
+    let s: str = "--ignore-gpu-blocklist --enable-gpu-rasterization --enable-zero-copy"
+    if a.gpu_dedicada { s.push(" --force_high_performance_gpu") }
+    // CPU: Chromium admite de 1 a 4 hilos de rasterizado; con menos de 4 núcleos decide él.
+    if nucleos >= 4 { s.push(" --num-raster-threads=4") }
+    if a.segundo_plano {
+        s.push(" --disable-background-timer-throttling --disable-renderer-backgrounding")
+        s.push(" --disable-backgrounding-occluded-windows")
+        s.push(" --disable-features=CalculateNativeWinOcclusion")
+    }
+    if a.sin_limite_fps { s.push(" --disable-frame-rate-limit --disable-gpu-vsync") }
+    s.push(" --autoplay-policy=no-user-gesture-required")
+    if !a.argumentos_extra.is_empty() {
+        s.push(" ")
+        s.push(a.argumentos_extra)
+    }
+    s
+}
+
+/// Carpeta de una ruta de Windows, sin la barra final.
+pub fn carpeta_de(ruta: str) -> str {
+    let corte: u64 = 0
+    let i: u64 = 0
+    while i < ruta.len() {
+        if ruta.byte(i) == '\\' { corte = i }
+        i += 1
+    }
+    ruta[0..corte].clone()
+}

@@ -1,0 +1,511 @@
+/// Visor de juegos web: una ventana de Windows normal con WebView2 (Chromium) dentro.
+///
+/// `main` lee `visor.ini`, crea la ventana y pide a WebView2 que abra la dirección. A partir de
+/// ahí Windows y WebView2 llaman a las funciones `@c_fn`, que encuentran el estado del programa
+/// en un bloque de memoria fijo (campos `E_*`).
+namespace visor
+
+// Campos del estado, en bytes desde su inicio.
+const E_HWND: u64 = 0
+const E_CONTROL: u64 = 8        // ICoreWebView2Controller
+const E_WEB: u64 = 16           // ICoreWebView2
+const E_COMPLETA: u64 = 24      // 1 en pantalla completa
+const E_COMPLETA_WEB: u64 = 32  // 1 si la pidió el juego
+const E_URL: u64 = 40
+const E_PID: u64 = 48           // proceso principal del motor web
+const E_CLASE: u64 = 56         // clase de prioridad de Windows
+const E_AL_CONTROL: u64 = 64    // objetos COM que reciben los avisos
+const E_AL_TECLA: u64 = 72
+const E_AL_COMPLETA: u64 = 80
+const E_AL_FALLO: u64 = 88
+const E_ARGUMENTOS: u64 = 96
+const E_TITULO: u64 = 104
+const E_TMP: u64 = 112          // 32 bytes para respuestas cortas
+const E_RECT: u64 = 144         // RECT, 16 bytes
+const E_POSICION: u64 = 160     // WINDOWPLACEMENT, 44 bytes
+const E_MONITOR: u64 = 208      // MONITORINFO, 40 bytes
+const E_PROCESO: u64 = 248      // PROCESSENTRY32W, 568 bytes
+const E_BYTES: u64 = 816
+
+// Un objeto COM nuestro: tabla, estado, identificador de interfaz (16 bytes) y su tabla de métodos.
+const O_ESTADO: u64 = 8
+const O_IID: u64 = 16
+const O_TABLA: u64 = 32
+
+const E_NOINTERFACE: i32 = -2147467262
+const E_OUTOFMEMORY: i32 = -2147024882
+const VENTANA_NORMAL: u32 = 0x00CF_0000   // WS_OVERLAPPEDWINDOW
+const GWL_STYLE: i32 = -16
+const GWLP_USERDATA: i32 = -21
+const VK_RETURN: u64 = 0x0D
+const VK_F5: u64 = 0x74
+const VK_F11: u64 = 0x7A
+
+/// Direcciones de las funciones de este archivo que llaman Windows y WebView2.
+extern service Dir {
+    @c_symbol("visor_ventana") fn ventana() -> std.ffi.CFn<u64>;
+    @c_symbol("visor_consultar") fn consultar() -> std.ffi.CFn<u64>;
+    @c_symbol("visor_sumar_ref") fn sumar_ref() -> std.ffi.CFn<u64>;
+    @c_symbol("visor_restar_ref") fn restar_ref() -> std.ffi.CFn<u64>;
+    @c_symbol("visor_entorno_listo") fn entorno_listo() -> std.ffi.CFn<u64>;
+    @c_symbol("visor_control_listo") fn control_listo() -> std.ffi.CFn<u64>;
+    @c_symbol("visor_tecla") fn tecla() -> std.ffi.CFn<u64>;
+    @c_symbol("visor_completa") fn completa() -> std.ffi.CFn<u64>;
+    @c_symbol("visor_fallo") fn fallo() -> std.ffi.CFn<u64>;
+    @c_symbol("visor_op_argumentos") fn op_argumentos() -> std.ffi.CFn<u64>;
+    @c_symbol("visor_op_version") fn op_version() -> std.ffi.CFn<u64>;
+    @c_symbol("visor_op_idioma") fn op_idioma() -> std.ffi.CFn<u64>;
+    @c_symbol("visor_op_sesion") fn op_sesion() -> std.ffi.CFn<u64>;
+    @c_symbol("visor_op_ignorar") fn op_ignorar() -> std.ffi.CFn<u64>;
+}
+
+// ---------------------------------------------------------------- Objetos COM propios
+
+/// QueryInterface: el objeto solo es `IUnknown` y la interfaz con la que se creó.
+@c_fn("visor_consultar")
+fn consultar(este: u64, iid: u64, salida: u64) -> i32 {
+    provide { std.Unsafe } {
+        let bajo = r64(iid)
+        let alto = r64(iid + 8)
+        let es_unknown = bajo == 0 && alto == 0x4600_0000_0000_00C0
+        let es_propia = bajo == r64(este + O_IID) && alto == r64(este + O_IID + 8)
+        w64(salida, if es_unknown || es_propia { este } else { 0 })
+        if es_unknown || es_propia { 0 } else { E_NOINTERFACE }
+    }
+}
+
+// Los objetos viven hasta el final del programa, así que contar referencias no hace falta.
+@c_fn("visor_sumar_ref") fn sumar_ref(_este: u64) -> u32 { 2 }
+@c_fn("visor_restar_ref") fn restar_ref(_este: u64) -> u32 { 1 }
+
+fn objeto(estado: u64, iid_bajo: u64, iid_alto: u64, metodos: [u64]) -> u64 needs { std.Unsafe, Win, Dir } {
+    let o = memoria(O_TABLA + (metodos.len() + 3) * 8)
+    w64(o, o + O_TABLA)
+    w64(o + O_ESTADO, estado)
+    w64(o + O_IID, iid_bajo)
+    w64(o + O_IID + 8, iid_alto)
+    w64(o + O_TABLA, Dir.consultar().raw())
+    w64(o + O_TABLA + 8, Dir.sumar_ref().raw())
+    w64(o + O_TABLA + 16, Dir.restar_ref().raw())
+    for i in 0..metodos.len() { w64(o + O_TABLA + 24 + i * 8, metodos[i]) }
+    o
+}
+
+// ICoreWebView2EnvironmentOptions: WebView2 lee aquí las opciones de Chromium.
+
+/// Devuelve una copia de `origen` (UTF-16) que libera quien llama, como pide COM.
+fn copia_com(origen: u64, salida: u64) -> i32 needs { std.Unsafe, Win } {
+    let p = std.ffi.Ptr.from_raw<u16>(origen)
+    let n: u64 = 0
+    while p.read_at(n) != 0 { n += 1 }
+    let dir = Win.reservar((n + 1) * 2)
+    w64(salida, dir)
+    if dir == 0 { return E_OUTOFMEMORY }
+    let q = std.ffi.MutPtr.from_raw<u16>(dir)
+    for i in 0..=n { q.write_at(i, p.read_at(i)) }
+    0
+}
+
+@c_fn("visor_op_argumentos")
+fn op_argumentos(este: u64, salida: u64) -> i32 {
+    provide { std.Unsafe, Win } { copia_com(r64(r64(este + O_ESTADO) + E_ARGUMENTOS), salida) }
+}
+
+/// Primera versión estable de WebView2: lo más nuevo se consulta antes de usarlo.
+@c_fn("visor_op_version")
+fn op_version(_este: u64, salida: u64) -> i32 {
+    provide { std.Unsafe, Win } { copia_com(texto("86.0.616.0"), salida) }
+}
+
+/// Idioma: ninguno, así que WebView2 usa el de Windows.
+@c_fn("visor_op_idioma")
+fn op_idioma(_este: u64, salida: u64) -> i32 {
+    provide { std.Unsafe } { w64(salida, 0) }
+    0
+}
+
+/// Inicio de sesión automático con la cuenta de Windows: no.
+@c_fn("visor_op_sesion")
+fn op_sesion(_este: u64, salida: u64) -> i32 {
+    provide { std.Unsafe } { w32(salida, 0) }
+    0
+}
+
+@c_fn("visor_op_ignorar") fn op_ignorar(_este: u64, _valor: u64) -> i32 { 0 }
+
+// ---------------------------------------------------------------- Ventana
+
+fn ajustar_tamano(e: u64) needs { std.Unsafe, Win, Com } {
+    let control = r64(e + E_CONTROL)
+    if control == 0 { return }
+    if Win.area_cliente(r64(e + E_HWND), e + E_RECT) != 0 {
+        // put_Bounds recibe el RECT por valor, que en x64 es un puntero a una copia.
+        let _ = com1(control, 6, e + E_RECT)
+    }
+}
+
+fn pantalla_completa(e: u64, activar: bool) needs { std.Unsafe, Win } {
+    if (r64(e + E_COMPLETA) == 1) == activar { return }
+    let hwnd = r64(e + E_HWND)
+    let estilo = Win.leer_dato(hwnd, GWL_STYLE).to_u64()
+    if activar {
+        w32(e + E_POSICION, 44)
+        w32(e + E_MONITOR, 40)
+        let _ = Win.leer_posicion(hwnd, e + E_POSICION)
+        if Win.datos_monitor(Win.monitor_de(hwnd, 2), e + E_MONITOR) == 0 { return }
+        let x = ri32(e + E_MONITOR + 4)
+        let y = ri32(e + E_MONITOR + 8)
+        w64(e + E_COMPLETA, 1)
+        let _ = Win.poner_dato(hwnd, GWL_STYLE, (estilo - (estilo & VENTANA_NORMAL.to_u64())).to_i64())
+        let _ = Win.colocar(hwnd, 0, x, y, ri32(e + E_MONITOR + 12) - x, ri32(e + E_MONITOR + 16) - y, 0x220)
+    } else {
+        w64(e + E_COMPLETA, 0)
+        let _ = Win.poner_dato(hwnd, GWL_STYLE, (estilo | VENTANA_NORMAL.to_u64()).to_i64())
+        let _ = Win.poner_posicion(hwnd, e + E_POSICION)
+        let _ = Win.colocar(hwnd, 0, 0, 0, 0, 0, 0x227)
+    }
+}
+
+/// F11 y Alt+Intro cambian la pantalla completa; F5 recarga. Dice si la tecla era nuestra.
+fn atajo(e: u64, tecla: u64, con_alt: bool) -> bool needs { std.Unsafe, Win, Com } {
+    if tecla == VK_F11 || (con_alt && tecla == VK_RETURN) {
+        pantalla_completa(e, r64(e + E_COMPLETA) == 0)
+        return true
+    }
+    if tecla == VK_F5 && r64(e + E_WEB) != 0 {
+        let _ = com0(r64(e + E_WEB), 31)
+        return true
+    }
+    false
+}
+
+@c_fn("visor_ventana")
+fn ventana(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 {
+    provide { std.Unsafe, Win } {
+        provide { Com } {
+            let e = Win.leer_dato(hwnd, GWLP_USERDATA).to_u64()
+            if e == 0 { return Win.mensaje_por_defecto(hwnd, msg, wp, lp) }
+            let control = r64(e + E_CONTROL)
+            match msg {
+                0x0005 => { ajustar_tamano(e); return 0 }                                  // WM_SIZE
+                0x0003 => { if control != 0 { let _ = com0(control, 23) } }                // WM_MOVE
+                0x0007 => { if control != 0 { let _ = com1(control, 12, 0) }; return 0 }   // WM_SETFOCUS
+                0x0100 => { if atajo(e, wp, false) { return 0 } }                          // WM_KEYDOWN
+                0x0104 => { if atajo(e, wp, true) { return 0 } }                           // WM_SYSKEYDOWN
+                0x0113 => { impulsar(e); return 0 }                                        // WM_TIMER
+                0x02E0 => {                                                                // WM_DPICHANGED
+                    let r = lp.to_u64()
+                    let x = ri32(r)
+                    let y = ri32(r + 4)
+                    let _ = Win.colocar(hwnd, 0, x, y, ri32(r + 8) - x, ri32(r + 12) - y, 0x14)
+                    return 0
+                }
+                0x0002 => {                                                                // WM_DESTROY
+                    w64(e + E_CONTROL, 0)
+                    w64(e + E_WEB, 0)
+                    if control != 0 { let _ = com0(control, 24) }
+                    Win.terminar(0)
+                    return 0
+                }
+                _ => {}
+            }
+            Win.mensaje_por_defecto(hwnd, msg, wp, lp)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Rendimiento
+
+/// Sube la prioridad de los procesos del motor web (principal, GPU y juego) y les quita el modo
+/// de ahorro de energía, para que Windows use los núcleos rápidos. Se repite con un reloj porque
+/// el motor crea procesos nuevos al cambiar de página.
+fn impulsar(e: u64) needs { std.Unsafe, Win } {
+    let pid = r64(e + E_PID).to_u32()
+    if pid == 0 { return }
+    let foto = Win.foto_procesos(2, 0)
+    if foto == 0 || foto == std.u64.MAX { return }
+    let datos = e + E_PROCESO
+    w32(datos, 568)
+    let quedan = Win.primer_proceso(foto, datos) != 0
+    while quedan {
+        let actual = r32(datos + 8)
+        if actual == pid || r32(datos + 32) == pid {
+            // PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION
+            let proceso = Win.abrir_proceso(0x1200, 0, actual)
+            if proceso != 0 {
+                let _ = Win.poner_prioridad(proceso, r64(e + E_CLASE).to_u32())
+                sin_ahorro(e, proceso)
+                let _ = Win.cerrar(proceso)
+            }
+        }
+        quedan = Win.siguiente_proceso(foto, datos) != 0
+    }
+    let _ = Win.cerrar(foto)
+}
+
+fn sin_ahorro(e: u64, proceso: u64) needs { std.Unsafe, Win } {
+    let t = e + E_TMP
+    w32(t, 1)
+    w32(t + 4, 5)   // velocidad de ejecución + precisión del reloj
+    w32(t + 8, 0)
+    if Win.ajustar_proceso(proceso, 4, t, 12) == 0 {
+        w32(t + 4, 1)   // Windows 10 antiguo solo conoce la primera
+        let _ = Win.ajustar_proceso(proceso, 4, t, 12)
+    }
+}
+
+// ---------------------------------------------------------------- Avisos de WebView2
+
+fn error_fatal(e: u64, mensaje: str) needs { std.Unsafe, Win } {
+    let _ = Win.aviso(r64(e + E_HWND), texto(mensaje), r64(e + E_TITULO), 0x10)
+    Win.terminar(1)
+}
+
+fn sin_motor(e: u64, codigo: i32) needs { std.Unsafe, Win } {
+    let m = "No se pudo iniciar WebView2 (código $codigo).\n\nWindows 11 ya lo trae. En Windows 10 puede faltar: ¿abrir la página de descarga de Microsoft?"
+    if Win.aviso(r64(e + E_HWND), texto(m), r64(e + E_TITULO), 0x14) == 6 {
+        let _ = Win.abrir(0, 0, texto("https://developer.microsoft.com/microsoft-edge/webview2/"), 0, 0, 1)
+    }
+    Win.terminar(1)
+}
+
+@c_fn("visor_entorno_listo")
+fn entorno_listo(este: u64, hr: i32, entorno: u64) -> i32 {
+    provide { std.Unsafe, Win } {
+        provide { Com } {
+            let e = r64(este + O_ESTADO)
+            if hr < 0 || entorno == 0 {
+                sin_motor(e, hr)
+                return 0
+            }
+            let r = com2(entorno, 3, r64(e + E_HWND), r64(e + E_AL_CONTROL))
+            if r < 0 { sin_motor(e, r) }
+            0
+        }
+    }
+}
+
+@c_fn("visor_control_listo")
+fn control_listo(este: u64, hr: i32, control: u64) -> i32 {
+    provide { std.Unsafe, Win } {
+        provide { Com } {
+            let e = r64(este + O_ESTADO)
+            if hr < 0 || control == 0 {
+                sin_motor(e, hr)
+                return 0
+            }
+            let _ = com0(control, 1)   // AddRef: lo guardamos
+            w64(e + E_CONTROL, control)
+            let t = e + E_TMP
+            w64(t, 0)
+            if com1(control, 25, t) < 0 || r64(t) == 0 {
+                error_fatal(e, "WebView2 no devolvió la vista web.")
+                return 0
+            }
+            let web = r64(t)
+            w64(e + E_WEB, web)
+            configurar(e, control, web)
+            ajustar_tamano(e)
+            if com1(web, 5, r64(e + E_URL)) < 0 {
+                error_fatal(e, "No se pudo abrir la dirección integrada.")
+                return 0
+            }
+            let _ = com1(control, 12, 0)
+            w64(t, 0)
+            if com1(web, 37, t) >= 0 { w64(e + E_PID, r32(t).to_u64()) }
+            impulsar(e)
+            let _ = Win.reloj(r64(e + E_HWND), 1, 5000, 0)
+            0
+        }
+    }
+}
+
+/// Quita lo que delata a un navegador y apunta los avisos que nos interesan.
+fn configurar(e: u64, control: u64, web: u64) needs { std.Unsafe, Com, Win } {
+    let t = e + E_TMP
+    w64(t, 0)
+    if com1(web, 3, t) >= 0 && r64(t) != 0 {
+        let ajustes = r64(t)
+        let _ = com1(ajustes, 10, 0)   // barra de estado
+        let _ = com1(ajustes, 12, 0)   // herramientas de desarrollo
+        let _ = com1(ajustes, 14, 0)   // menú del botón derecho
+        let _ = com1(ajustes, 18, 0)   // zoom con Ctrl+rueda
+        let a3 = interfaz(e, ajustes, 0x4854_AF33_FDB5_AB74, 0xBA5E_EB1D_630A_F084)
+        if a3 != 0 {
+            let _ = com1(a3, 24, 0)    // atajos del navegador (Ctrl+F, Ctrl+P...)
+            let _ = com0(a3, 2)
+        }
+        let _ = com0(ajustes, 2)
+    }
+    let c2 = interfaz(e, control, 0x4228_D4CA_C979_903E, 0xAB6E_A93F_EE47_EB92)
+    if c2 != 0 {
+        let _ = com1(c2, 27, 0xFF)     // fondo negro opaco: evita el destello blanco
+        let _ = com0(c2, 2)
+    }
+    let _ = com2(control, 19, r64(e + E_AL_TECLA), t)
+    let _ = com2(web, 52, r64(e + E_AL_COMPLETA), t)
+    let _ = com2(web, 25, r64(e + E_AL_FALLO), t)
+}
+
+/// QueryInterface; 0 si la versión instalada de WebView2 no tiene esa interfaz.
+fn interfaz(e: u64, obj: u64, iid_bajo: u64, iid_alto: u64) -> u64 needs { std.Unsafe, Com } {
+    let t = e + E_TMP
+    w64(t + 8, iid_bajo)
+    w64(t + 16, iid_alto)
+    w64(t + 24, 0)
+    if com2(obj, 0, t + 8, t + 24) < 0 { return 0 }
+    r64(t + 24)
+}
+
+@c_fn("visor_tecla")
+fn tecla(este: u64, _emisor: u64, datos: u64) -> i32 {
+    if datos == 0 { return 0 }
+    provide { std.Unsafe, Win } {
+        provide { Com } {
+            let e = r64(este + O_ESTADO)
+            let t = e + E_TMP
+            w64(t, 0)
+            let _ = com1(datos, 3, t)
+            let tipo = r32(t)
+            if tipo != 0 && tipo != 2 { return 0 }   // solo al pulsar
+            let _ = com1(datos, 6, t)
+            if r32(t + 16) != 0 { return 0 }         // tecla mantenida
+            w64(t, 0)
+            let _ = com1(datos, 4, t)
+            if atajo(e, r32(t).to_u64(), tipo == 2) { let _ = com1(datos, 8, 1) }
+            0
+        }
+    }
+}
+
+/// El juego pidió o soltó la pantalla completa. Si ya estaba puesta con F11, se respeta al salir.
+@c_fn("visor_completa")
+fn completa(este: u64, web: u64, _datos: u64) -> i32 {
+    if web == 0 { return 0 }
+    provide { std.Unsafe, Win } {
+        provide { Com } {
+            let e = r64(este + O_ESTADO)
+            let t = e + E_TMP
+            w64(t, 0)
+            if com1(web, 54, t) < 0 { return 0 }
+            if r32(t) != 0 {
+                if r64(e + E_COMPLETA) == 0 {
+                    w64(e + E_COMPLETA_WEB, 1)
+                    pantalla_completa(e, true)
+                }
+            } else if r64(e + E_COMPLETA_WEB) == 1 {
+                w64(e + E_COMPLETA_WEB, 0)
+                pantalla_completa(e, false)
+            }
+            0
+        }
+    }
+}
+
+@c_fn("visor_fallo")
+fn fallo(este: u64, web: u64, datos: u64) -> i32 {
+    if web == 0 || datos == 0 { return 0 }
+    provide { std.Unsafe, Win } {
+        provide { Com } {
+            let e = r64(este + O_ESTADO)
+            let t = e + E_TMP
+            w64(t, 0)
+            let _ = com1(datos, 3, t)
+            match r32(t) {
+                0 => { error_fatal(e, "El motor web se cerró de forma inesperada.") }
+                1 => { let _ = com0(web, 31) }   // se cayó el juego: recargar
+                _ => {}
+            }
+            0
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Arranque
+
+fn carpeta_programa() -> str needs { std.Unsafe, Win } {
+    let dir = memoria(65536)
+    let n = Win.ruta_modulo(0, dir, 32767).to_u64()
+    let p = std.ffi.Ptr.from_raw<u16>(dir)
+    let unidades: Vec<u16> = Vec.with_capacity(n)
+    for i in 0..n { unidades.push(p.read_at(i)) }
+    carpeta_de(std.utf16.utf16_to_utf8_lossy(unidades))
+}
+
+fn clase_prioridad(p: Prioridad) -> u64 {
+    match p { .Normal => 0x20, .PorEncima => 0x8000, .Alta => 0x80 }
+}
+
+fn crear_ventana(e: u64, a: Ajustes) -> u64 needs { std.Unsafe, Win, Dir } {
+    let modulo = Win.modulo(0)
+    let nombre = texto("VisorJuego")
+    let icono = Win.icono(modulo, 1)
+    let c = memoria(80)   // WNDCLASSEXW
+    w32(c, 80)
+    w64(c + 8, Dir.ventana().raw())
+    w64(c + 24, modulo)
+    w64(c + 32, icono)
+    w64(c + 40, Win.cursor(0, 32512))
+    w64(c + 48, Win.pincel(4))
+    w64(c + 64, nombre)
+    w64(c + 72, icono)
+    if Win.registrar_clase(c) == 0 { return 0 }
+    let por_defecto = std.i32.MIN   // CW_USEDEFAULT
+    let hwnd = Win.crear_ventana(0, nombre, r64(e + E_TITULO), VENTANA_NORMAL, por_defecto, por_defecto, a.ancho.to_i32(), a.alto.to_i32(), 0, 0, modulo, 0)
+    if hwnd == 0 { return 0 }
+    w64(e + E_HWND, hwnd)
+    let _ = Win.poner_dato(hwnd, GWLP_USERDATA, e.to_i64())
+    w32(e + E_TMP, 1)
+    let _ = Win.atributo_dwm(hwnd, 20, e + E_TMP, 4)   // barra de título oscura
+    hwnd
+}
+
+fn iniciar_motor(e: u64, carpeta: str, datos: str) needs { std.Unsafe, Win, Com, Dir } {
+    let dll = Win.cargar(texto("$carpeta\\WebView2Loader.dll"))
+    let crear = if dll == 0 { 0 } else { Win.buscar(dll, texto_bytes("CreateCoreWebView2EnvironmentWithOptions")) }
+    if crear == 0 {
+        error_fatal(e, "Falta WebView2Loader.dll. Debe estar en la misma carpeta que este programa.")
+        return
+    }
+    let ignorar = Dir.op_ignorar().raw()
+    let opciones = objeto(e, 0x4766_1E9A_2FDE_08A8, 0xC5D1_B9CE_A995_058C, [Dir.op_argumentos().raw(), ignorar, Dir.op_idioma().raw(), ignorar, Dir.op_version().raw(), ignorar, Dir.op_sesion().raw(), ignorar])
+    w64(e + E_AL_CONTROL, objeto(e, 0x4260_C9B7_6C48_19F3, 0x8CF6_E7BD_F5C9_2781, [Dir.control_listo().raw()]))
+    w64(e + E_AL_TECLA, objeto(e, 0x41A8_FA79_B29C_7E28, 0xB2DC_761C_8165_448E, [Dir.tecla().raw()]))
+    w64(e + E_AL_COMPLETA, objeto(e, 0x45BE_AFEF_E45D_98B1, 0x737F_8628_776C_AF8B, [Dir.completa().raw()]))
+    w64(e + E_AL_FALLO, objeto(e, 0x42D9_990B_79E0_AEA4, 0xF1C7_5B2E_CC0F_1DAA, [Dir.fallo().raw()]))
+    let al_entorno = objeto(e, 0x4BD2_C9D8_4E8A_3389, 0x4DC1_6CEE_4F12_B5B6, [Dir.entorno_listo().raw()])
+    let r = Com.m3(crear, 0, texto(datos), opciones, al_entorno)
+    if r < 0 { sin_motor(e, r) }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.Unsafe, Win, Dir } {
+        provide { Com } {
+            let carpeta = carpeta_programa()
+            let a = Ajustes { url: "https://playm.com.mx/App/" }
+
+            let e = memoria(E_BYTES)
+            w64(e + E_TITULO, texto(a.titulo))
+            w64(e + E_URL, texto(a.url))
+            w64(e + E_CLASE, clase_prioridad(a.prioridad))
+            w64(e + E_ARGUMENTOS, texto(argumentos_motor(a, Win.nucleos(0xFFFF))))
+
+            let _ = Win.co_iniciar(0, 2)
+            let hwnd = crear_ventana(e, a)
+            if hwnd == 0 { return 3 }
+            let _ = Win.mostrar(hwnd, 1)
+            if a.pantalla_completa { pantalla_completa(e, true) }
+            let _ = Win.no_dormir(0x8000_0003)   // ni suspensión ni apagado de pantalla mientras juegas
+
+            let local = std.sys.Env.var("LOCALAPPDATA") ?? carpeta
+            iniciar_motor(e, carpeta, "$local\\VisorJuego")
+
+            let msg = memoria(48)
+            while Win.leer_mensaje(msg, 0, 0, 0) > 0 {
+                let _ = Win.traducir(msg)
+                let _ = Win.despachar(msg)
+            }
+            r32(msg + 16).to_u8()   // código de PostQuitMessage
+        }
+    }
+}

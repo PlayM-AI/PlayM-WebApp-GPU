@@ -1,0 +1,95 @@
+/// Funciones de Windows y ayudas de memoria que usa el visor.
+/// Los punteros y manejadores viajan como `u64`: en Windows de 64 bits ocupan lo mismo.
+namespace visor
+
+pub extern service Win {
+    // Memoria y COM
+    fn co_iniciar(reservado: u64, modo: u32) -> i32 = "CoInitializeEx";
+    fn reservar(bytes: u64) -> u64 = "CoTaskMemAlloc";
+    // Ventana
+    fn registrar_clase(clase: u64) -> u16 = "RegisterClassExW";
+    fn crear_ventana(ex: u32, clase: u64, titulo: u64, estilo: u32, x: i32, y: i32, ancho: i32, alto: i32, padre: u64, menu: u64, modulo: u64, dato: u64) -> u64 = "CreateWindowExW";
+    fn mensaje_por_defecto(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 = "DefWindowProcW";
+    fn mostrar(hwnd: u64, modo: i32) -> i32 = "ShowWindow";
+    fn leer_mensaje(msg: u64, hwnd: u64, desde: u32, hasta: u32) -> i32 = "GetMessageW";
+    fn traducir(msg: u64) -> i32 = "TranslateMessage";
+    fn despachar(msg: u64) -> i64 = "DispatchMessageW";
+    fn terminar(codigo: i32) = "PostQuitMessage";
+    fn leer_dato(hwnd: u64, indice: i32) -> i64 = "GetWindowLongPtrW";
+    fn poner_dato(hwnd: u64, indice: i32, valor: i64) -> i64 = "SetWindowLongPtrW";
+    fn area_cliente(hwnd: u64, rect: u64) -> i32 = "GetClientRect";
+    fn colocar(hwnd: u64, tras: u64, x: i32, y: i32, ancho: i32, alto: i32, modo: u32) -> i32 = "SetWindowPos";
+    fn leer_posicion(hwnd: u64, posicion: u64) -> i32 = "GetWindowPlacement";
+    fn poner_posicion(hwnd: u64, posicion: u64) -> i32 = "SetWindowPlacement";
+    fn monitor_de(hwnd: u64, modo: u32) -> u64 = "MonitorFromWindow";
+    fn datos_monitor(monitor: u64, datos: u64) -> i32 = "GetMonitorInfoW";
+    fn cursor(modulo: u64, id: u64) -> u64 = "LoadCursorW";
+    fn icono(modulo: u64, id: u64) -> u64 = "LoadIconW";
+    fn aviso(hwnd: u64, texto: u64, titulo: u64, tipo: u32) -> i32 = "MessageBoxW";
+    fn reloj(hwnd: u64, id: u64, ms: u32, funcion: u64) -> u64 = "SetTimer";
+    fn pincel(id: i32) -> u64 = "GetStockObject";
+    fn atributo_dwm(hwnd: u64, atributo: u32, valor: u64, bytes: u32) -> i32 = "DwmSetWindowAttribute";
+    fn abrir(hwnd: u64, verbo: u64, archivo: u64, parametros: u64, carpeta: u64, modo: i32) -> u64 = "ShellExecuteW";
+    // Módulos
+    fn modulo(nombre: u64) -> u64 = "GetModuleHandleW";
+    fn ruta_modulo(modulo: u64, texto: u64, max: u32) -> u32 = "GetModuleFileNameW";
+    fn cargar(ruta: u64) -> u64 = "LoadLibraryW";
+    fn buscar(modulo: u64, nombre: u64) -> u64 = "GetProcAddress";
+    // Rendimiento
+    fn nucleos(grupo: u16) -> u32 = "GetActiveProcessorCount";
+    fn no_dormir(modo: u32) -> u32 = "SetThreadExecutionState";
+    fn foto_procesos(modo: u32, pid: u32) -> u64 = "CreateToolhelp32Snapshot";
+    fn primer_proceso(foto: u64, datos: u64) -> i32 = "Process32FirstW";
+    fn siguiente_proceso(foto: u64, datos: u64) -> i32 = "Process32NextW";
+    fn abrir_proceso(permisos: u32, heredar: i32, pid: u32) -> u64 = "OpenProcess";
+    fn poner_prioridad(proceso: u64, clase: u32) -> i32 = "SetPriorityClass";
+    fn ajustar_proceso(proceso: u64, tipo: i32, datos: u64, bytes: u32) -> i32 = "SetProcessInformation";
+    fn cerrar(manejador: u64) -> i32 = "CloseHandle";
+}
+
+/// Llamadas a métodos COM por su dirección. Todos reciben el objeto como primer argumento.
+pub extern service Com {
+    @indirect fn m0(fp: u64, obj: u64) -> i32;
+    @indirect fn m1(fp: u64, obj: u64, a: u64) -> i32;
+    @indirect fn m2(fp: u64, obj: u64, a: u64, b: u64) -> i32;
+    @indirect fn m3(fp: u64, obj: u64, a: u64, b: u64, c: u64) -> i32;
+}
+
+fn r64(dir: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(dir).read() }
+fn r32(dir: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(dir).read() }
+fn ri32(dir: u64) -> i32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<i32>(dir).read() }
+fn w64(dir: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(dir).write(v) }
+fn w32(dir: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(dir).write(v) }
+
+/// Memoria a cero de al menos `bytes`. Solo se pide al arrancar y vive hasta que se cierra el programa.
+fn memoria(bytes: u64) -> u64 needs { std.Unsafe, Win } {
+    let palabras = (bytes + 7) / 8
+    let dir = Win.reservar(palabras * 8)
+    assert dir != 0
+    for i in 0..palabras { w64(dir + i * 8, 0) }
+    dir
+}
+
+/// Copia `s` como texto UTF-16 terminado en cero.
+fn texto(s: str) -> u64 needs { std.Unsafe, Win } {
+    let unidades = std.utf16.utf8_to_utf16(s)
+    let dir = memoria((unidades.len() + 1) * 2)
+    let p = std.ffi.MutPtr.from_raw<u16>(dir)
+    for i in 0..unidades.len() { p.write_at(i, unidades[i]) }
+    dir
+}
+
+/// Copia `s` como texto de bytes terminado en cero.
+fn texto_bytes(s: str) -> u64 needs { std.Unsafe, Win } {
+    let dir = memoria(s.len() + 1)
+    let p = std.ffi.MutPtr.from_raw<u8>(dir)
+    for i in 0..s.len() { p.write_at(i, s.byte(i)) }
+    dir
+}
+
+/// Dirección del método `puesto` en la tabla de un objeto COM.
+fn metodo(obj: u64, puesto: u64) -> u64 needs { std.Unsafe } { r64(r64(obj) + puesto * 8) }
+
+fn com0(obj: u64, puesto: u64) -> i32 needs { std.Unsafe, Com } { Com.m0(metodo(obj, puesto), obj) }
+fn com1(obj: u64, puesto: u64, a: u64) -> i32 needs { std.Unsafe, Com } { Com.m1(metodo(obj, puesto), obj, a) }
+fn com2(obj: u64, puesto: u64, a: u64, b: u64) -> i32 needs { std.Unsafe, Com } { Com.m2(metodo(obj, puesto), obj, a, b) }
